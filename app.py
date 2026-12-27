@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import threading
 import time
 from collections import Counter
 
@@ -9,32 +8,8 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
-try:
-    import av
-    from streamlit_webrtc import WebRtcMode, webrtc_streamer
-
-    WEBRTC_AVAILABLE = True
-except Exception:
-    WEBRTC_AVAILABLE = False
-
 from ai_engine import APDDetector
 from database import DatabaseManager
-
-
-class StreamMonitorState:
-    """Menyimpan status pemantauan live stream secara thread-safe untuk WebRTC."""
-
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.infer_lock = threading.Lock()
-        self.last_log_time = {"no-helmet": 0.0, "no-vest": 0.0}
-        self.session_saved = 0
-        self.fps = 0.0
-        self.prev_time = 0.0
-        self.current_violations: list[str] = []
-        self.last_saved_at = 0.0
-        self.conf_threshold = 0.25
-        self.cooldown_sec = 5
 
 # --- PENGATURAN HALAMAN ---
 st.set_page_config(
@@ -534,162 +509,18 @@ else:
 
             cap.release()
 
-    # --- FUNGSI LIVE STREAM WEBRTC (JALAN DI HOSTING STREAMLIT CLOUD & LOKAL) ---
-    def start_webrtc_stream(key_suffix: str):
-        state_key = f"webrtc_monitor_{key_suffix}"
-        if state_key not in st.session_state:
-            st.session_state[state_key] = StreamMonitorState()
-
-        monitor: StreamMonitorState = st.session_state[state_key]
-        with monitor.lock:
-            monitor.conf_threshold = new_conf
-            monitor.cooldown_sec = cooldown_sec
-
-        has_turn_env = any(
-            os.getenv(k)
-            for k in ("HF_TOKEN", "CLOUDFLARE_TURN_KEY_ID", "TWILIO_ACCOUNT_SID")
-        )
-        rtc_cfg = (
-            None
-            if has_turn_env
-            else {
-                "iceServers": [
-                    {
-                        "urls": [
-                            "stun:stun.l.google.com:19302",
-                            "stun:stun1.l.google.com:19302",
-                            "stun:stun2.l.google.com:19302",
-                            "stun:stun.cloudflare.com:3478",
-                        ]
-                    }
-                ]
-            }
-        )
-
-        def video_frame_callback(frame: "av.VideoFrame") -> "av.VideoFrame":
-            img = frame.to_ndarray(format="bgr24")
-
-            with monitor.lock:
-                active_conf = monitor.conf_threshold
-                active_cooldown = monitor.cooldown_sec
-
-            with monitor.infer_lock:
-                detector.conf_threshold = active_conf
-                processed_frame, violations = detector.process_frame(img)
-
-            now_time = time.time()
-            with monitor.lock:
-                if monitor.prev_time > 0:
-                    inst_fps = 1.0 / max(now_time - monitor.prev_time, 1e-6)
-                    monitor.fps = (
-                        inst_fps
-                        if monitor.fps == 0.0
-                        else (0.7 * monitor.fps + 0.3 * inst_fps)
-                    )
-                monitor.prev_time = now_time
-                monitor.current_violations = list(violations)
-
-                to_log = []
-                for violation in violations:
-                    if (now_time - monitor.last_log_time.get(violation, 0.0)) > active_cooldown:
-                        monitor.last_log_time[violation] = now_time
-                        monitor.session_saved += 1
-                        monitor.last_saved_at = now_time
-                        to_log.append(violation)
-
-            for violation in to_log:
-                db.log_violation(violation, processed_frame)
-
-            return av.VideoFrame.from_ndarray(processed_frame, format="bgr24")
-
-        col1, col2 = st.columns([2.8, 1.2], gap="large")
-
-        with col1:
-            webrtc_ctx = webrtc_streamer(
-                key=f"safevision_webrtc_{key_suffix}",
-                mode=WebRtcMode.SENDRECV,
-                rtc_configuration=rtc_cfg,
-                media_stream_constraints={
-                    "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
-                    "audio": False,
-                },
-                video_frame_callback=video_frame_callback,
-                async_processing=True,
-                video_html_attrs={
-                    "autoPlay": True,
-                    "controls": False,
-                    "muted": True,
-                    "playsInline": True,
-                    "style": {
-                        "width": "100%",
-                        "borderRadius": "14px",
-                        "border": "1px solid #2B344A",
-                    },
-                },
-            )
-            if not webrtc_ctx.state.playing:
-                st.caption(
-                    "💡 Klik tombol **START** di atas (dan pilih kamera lewat **SELECT DEVICE** bila perlu) untuk memulai *live stream* deteksi APD secara *real-time*."
-                )
-
-        with col2:
-            st.subheader("📡 Status Langsung")
-
-            @st.fragment(run_every=1.5 if webrtc_ctx.state.playing else None)
-            def render_live_status():
-                with monitor.lock:
-                    cur_fps = monitor.fps
-                    cur_saved = monitor.session_saved
-                    cur_viols = list(monitor.current_violations)
-                    recent_save = (time.time() - monitor.last_saved_at) <= 2.5
-
-                if not webrtc_ctx.state.playing:
-                    st.info("⏳ Klik **START** pada panel video untuk mengaktifkan kamera...")
-                    disp_fps = "- FPS"
-                else:
-                    disp_fps = f"{cur_fps:.1f} FPS" if cur_fps > 0 else "... FPS"
-                    if recent_save and cur_viols:
-                        st.warning(
-                            f"📸 **BUKTI TERSIMPAN KE DATABASE!**\n\nPelanggaran: `{', '.join(cur_viols)}`"
-                        )
-                    elif cur_viols:
-                        st.error(
-                            f"⚠️ **PELANGGARAN TERDETEKSI**\n\nJenis: `{', '.join(cur_viols)}`"
-                        )
-                    else:
-                        st.success("✅ **AREA AMAN**\n\nSeluruh pekerja mematuhi standar APD.")
-
-                m1, m2 = st.columns(2)
-                m1.metric("⚡ Kecepatan", disp_fps)
-                m2.metric("📸 Tersimpan Sesi Ini", f"{cur_saved}")
-
-            render_live_status()
-
-            with st.expander("ℹ️ Panduan Warna & Sistem", expanded=True):
-                st.markdown(
-                    f"""
-                    - 🟥 **Kotak Merah:** Pelanggaran (`no-helmet`, `no-vest`)
-                    - 🟩 **Kotak Hijau:** Patuh APD (`helmet`, `vest`)
-                    - ⏱️ **Cooldown Aktif:** `{cooldown_sec}` detik per jenis pelanggaran
-                    - 🎯 **Threshold Saat Ini:** `{detector.conf_threshold:.2f}`
-                    """
-                )
-
     # --- HALAMAN 1: KAMERA LAPTOP ---
     if menu == "💻 Kamera Laptop":
         render_page_banner(
             "💻 Pemantauan via Kamera Laptop",
-            "Deteksi kepatuhan penggunaan helm dan rompi keselamatan secara real-time melalui live video stream.",
+            "Deteksi kepatuhan penggunaan helm dan rompi keselamatan secara real-time melalui webcam internal.",
             [
-                "Protokol: WebRTC Live Stream" if WEBRTC_AVAILABLE else "Sumber: Webcam Internal (Index 0)",
+                "Sumber: Webcam Internal (Index 0)",
                 f"Confidence: {detector.conf_threshold:.2f}",
                 f"Cooldown: {cooldown_sec}s",
             ],
         )
-        if WEBRTC_AVAILABLE:
-            start_webrtc_stream("laptop")
-        else:
-            start_camera_stream(0, "laptop")
+        start_camera_stream(0, "laptop")
 
     # --- HALAMAN 2: KAMERA HP (IP CAMERA) ---
     elif menu == "📱 Kamera HP (IP Camera)":
