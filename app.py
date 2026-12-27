@@ -1,6 +1,6 @@
-import hashlib
 import os
 import sqlite3
+import threading
 import time
 from collections import Counter
 
@@ -9,10 +9,32 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 
+try:
+    import av
+    from streamlit_webrtc import WebRtcMode, webrtc_streamer
+
+    WEBRTC_AVAILABLE = True
+except Exception:
+    WEBRTC_AVAILABLE = False
+
 from ai_engine import APDDetector
 from database import DatabaseManager
 
-IS_CLOUD_ENV = os.path.exists("/mount/src") or bool(os.environ.get("STREAMLIT_SHARING_MODE"))
+
+class StreamMonitorState:
+    """Menyimpan status pemantauan live stream secara thread-safe untuk WebRTC."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.infer_lock = threading.Lock()
+        self.last_log_time = {"no-helmet": 0.0, "no-vest": 0.0}
+        self.session_saved = 0
+        self.fps = 0.0
+        self.prev_time = 0.0
+        self.current_violations: list[str] = []
+        self.last_saved_at = 0.0
+        self.conf_threshold = 0.25
+        self.cooldown_sec = 5
 
 # --- PENGATURAN HALAMAN ---
 st.set_page_config(
@@ -473,15 +495,9 @@ else:
             while run_camera:
                 ret, frame = cap.read()
                 if not ret:
-                    if IS_CLOUD_ENV:
-                        frame_window.warning(
-                            "🌐 **Aplikasi sedang berjalan di Server Cloud.** Server cloud tidak memiliki akses langsung ke hardware webcam lokal (`cv2.VideoCapture`) maupun IP Wi-Fi lokal (`192.168.x.x`). "
-                            "Silakan gunakan tab **📸 Kamera Browser (Cloud & Web)** di atas untuk mengakses kamera perangkat Anda melalui browser."
-                        )
-                    else:
-                        frame_window.error(
-                            "❌ Gagal mengakses stream kamera. Periksa koneksi jaringan/URL atau pastikan kamera tidak sedang dipakai aplikasi lain."
-                        )
+                    frame_window.error(
+                        "❌ Gagal mengakses stream kamera. Periksa koneksi jaringan/URL atau pastikan kamera tidak sedang dipakai aplikasi lain."
+                    )
                     status_placeholder.error("🔌 Koneksi Kamera Terputus")
                     break
 
@@ -518,200 +534,188 @@ else:
 
             cap.release()
 
-    # --- FUNGSI REUSABLE UNTUK KAMERA BROWSER (MENDUKUNG HOSTING CLOUD & LOKAL) ---
-    def render_browser_camera_panel(key_suffix: str, prompt_label: str):
-        if "saved_cam_hashes" not in st.session_state:
-            st.session_state["saved_cam_hashes"] = set()
+    # --- FUNGSI LIVE STREAM WEBRTC (JALAN DI HOSTING STREAMLIT CLOUD & LOKAL) ---
+    def start_webrtc_stream(key_suffix: str):
+        state_key = f"webrtc_monitor_{key_suffix}"
+        if state_key not in st.session_state:
+            st.session_state[state_key] = StreamMonitorState()
 
-        col_cam, col_info = st.columns([2.2, 1.2], gap="large")
-        with col_cam:
-            auto_save = st.toggle(
-                "💾 Simpan bukti otomatis ke Database saat pelanggaran terdeteksi",
-                value=True,
-                key=f"auto_save_cam_{key_suffix}",
+        monitor: StreamMonitorState = st.session_state[state_key]
+        with monitor.lock:
+            monitor.conf_threshold = new_conf
+            monitor.cooldown_sec = cooldown_sec
+
+        has_turn_env = any(
+            os.getenv(k)
+            for k in ("HF_TOKEN", "CLOUDFLARE_TURN_KEY_ID", "TWILIO_ACCOUNT_SID")
+        )
+        rtc_cfg = (
+            None
+            if has_turn_env
+            else {
+                "iceServers": [
+                    {
+                        "urls": [
+                            "stun:stun.l.google.com:19302",
+                            "stun:stun1.l.google.com:19302",
+                            "stun:stun2.l.google.com:19302",
+                            "stun:stun.cloudflare.com:3478",
+                        ]
+                    }
+                ]
+            }
+        )
+
+        def video_frame_callback(frame: "av.VideoFrame") -> "av.VideoFrame":
+            img = frame.to_ndarray(format="bgr24")
+
+            with monitor.lock:
+                active_conf = monitor.conf_threshold
+                active_cooldown = monitor.cooldown_sec
+
+            with monitor.infer_lock:
+                detector.conf_threshold = active_conf
+                processed_frame, violations = detector.process_frame(img)
+
+            now_time = time.time()
+            with monitor.lock:
+                if monitor.prev_time > 0:
+                    inst_fps = 1.0 / max(now_time - monitor.prev_time, 1e-6)
+                    monitor.fps = (
+                        inst_fps
+                        if monitor.fps == 0.0
+                        else (0.7 * monitor.fps + 0.3 * inst_fps)
+                    )
+                monitor.prev_time = now_time
+                monitor.current_violations = list(violations)
+
+                to_log = []
+                for violation in violations:
+                    if (now_time - monitor.last_log_time.get(violation, 0.0)) > active_cooldown:
+                        monitor.last_log_time[violation] = now_time
+                        monitor.session_saved += 1
+                        monitor.last_saved_at = now_time
+                        to_log.append(violation)
+
+            for violation in to_log:
+                db.log_violation(violation, processed_frame)
+
+            return av.VideoFrame.from_ndarray(processed_frame, format="bgr24")
+
+        col1, col2 = st.columns([2.8, 1.2], gap="large")
+
+        with col1:
+            webrtc_ctx = webrtc_streamer(
+                key=f"safevision_webrtc_{key_suffix}",
+                mode=WebRtcMode.SENDRECV,
+                rtc_configuration=rtc_cfg,
+                media_stream_constraints={
+                    "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
+                    "audio": False,
+                },
+                video_frame_callback=video_frame_callback,
+                async_processing=True,
+                video_html_attrs={
+                    "autoPlay": True,
+                    "controls": False,
+                    "muted": True,
+                    "playsInline": True,
+                    "style": {
+                        "width": "100%",
+                        "borderRadius": "14px",
+                        "border": "1px solid #2B344A",
+                    },
+                },
             )
-            cam_file = st.camera_input(prompt_label, key=f"browser_cam_{key_suffix}")
-
-        with col_info:
-            with st.container(border=True):
-                st.subheader("🌐 Mode Kamera Browser")
+            if not webrtc_ctx.state.playing:
                 st.caption(
-                    "Mengakses kamera langsung melalui izin browser (WebRTC/MediaDevices), sehingga **tetap berfungsi normal saat aplikasi di-hosting di Streamlit Cloud** maupun dibuka dari browser HP/Laptop."
-                )
-                st.markdown(
-                    f"""
-                    - 🎯 **Confidence Aktif:** `{detector.conf_threshold:.2f}`
-                    - 🟥 **Kotak Merah:** Pelanggaran (`no-helmet`, `no-vest`)
-                    - 🟩 **Kotak Hijau:** Patuh APD (`helmet`, `vest`)
-                    """
+                    "💡 Klik tombol **START** di atas (dan pilih kamera lewat **SELECT DEVICE** bila perlu) untuk memulai *live stream* deteksi APD secara *real-time*."
                 )
 
-        if cam_file is not None:
-            raw_bytes = cam_file.getvalue()
-            photo_hash = hashlib.md5(raw_bytes).hexdigest()
-            file_bytes = np.asarray(bytearray(raw_bytes), dtype=np.uint8)
-            frame = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        with col2:
+            st.subheader("📡 Status Langsung")
 
-            if frame is None:
-                st.error("❌ Gagal membaca tangkapan gambar dari kamera browser.")
-                return
+            @st.fragment(run_every=1.5 if webrtc_ctx.state.playing else None)
+            def render_live_status():
+                with monitor.lock:
+                    cur_fps = monitor.fps
+                    cur_saved = monitor.session_saved
+                    cur_viols = list(monitor.current_violations)
+                    recent_save = (time.time() - monitor.last_saved_at) <= 2.5
 
-            processed_frame, violations, detections = analyze_static_image(detector, frame)
-            frame_res_rgb = cv2.cvtColor(processed_frame, cv2.COLOR_BGR2RGB)
-
-            counts = Counter(d["Kelas Objek"] for d in detections)
-            compliant_count = counts.get("helmet", 0) + counts.get("vest", 0)
-            violation_count = counts.get("no-helmet", 0) + counts.get("no-vest", 0)
-
-            st.divider()
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("🔍 Total Objek", f"{len(detections)}")
-            k2.metric("✅ Atribut Patuh", f"{compliant_count}")
-            k3.metric("🚨 Pelanggaran", f"{violation_count}")
-            k4.metric("👷 Pekerja", f"{counts.get('person', 0)}")
-
-            res_left, res_right = st.columns([1.85, 1.15], gap="large")
-            with res_left:
-                st.image(frame_res_rgb, caption="Hasil Deteksi AI dari Kamera Browser", width="stretch")
-
-            with res_right:
-                with st.container(border=True):
-                    st.subheader("📋 Hasil Pemeriksaan")
-                    if violations:
-                        formatted_v = "\n".join(f"- **{VIOLATION_LABELS.get(v, v)}**" for v in violations)
-                        st.error(f"⚠️ **Terdeteksi Pelanggaran K3:**\n\n{formatted_v}")
-
-                        if auto_save and photo_hash not in st.session_state["saved_cam_hashes"]:
-                            for v in violations:
-                                db.log_violation(v, processed_frame)
-                            st.session_state["saved_cam_hashes"].add(photo_hash)
-                            st.toast("Bukti pelanggaran otomatis tersimpan ke database!", icon="📸")
-
-                        if photo_hash in st.session_state["saved_cam_hashes"]:
-                            st.success("📸 Bukti foto ini sudah tercatat di Dashboard & Log.")
-                        elif st.button(
-                            "💾 Simpan Bukti ke Database",
-                            type="primary",
-                            width="stretch",
-                            key=f"manual_save_cam_{key_suffix}",
-                        ):
-                            for v in violations:
-                                db.log_violation(v, processed_frame)
-                            st.session_state["saved_cam_hashes"].add(photo_hash)
-                            st.toast("Bukti pelanggaran berhasil disimpan!", icon="✅")
-                            st.rerun()
-                    elif len(detections) == 0:
+                if not webrtc_ctx.state.playing:
+                    st.info("⏳ Klik **START** pada panel video untuk mengaktifkan kamera...")
+                    disp_fps = "- FPS"
+                else:
+                    disp_fps = f"{cur_fps:.1f} FPS" if cur_fps > 0 else "... FPS"
+                    if recent_save and cur_viols:
                         st.warning(
-                            "🔎 **Tidak Ada Objek Terdeteksi**\n\nPastikan pekerja terlihat jelas atau turunkan *Confidence Threshold* di sidebar."
+                            f"📸 **BUKTI TERSIMPAN KE DATABASE!**\n\nPelanggaran: `{', '.join(cur_viols)}`"
+                        )
+                    elif cur_viols:
+                        st.error(
+                            f"⚠️ **PELANGGARAN TERDETEKSI**\n\nJenis: `{', '.join(cur_viols)}`"
                         )
                     else:
-                        st.success("✅ **AREA AMAN**\n\nSeluruh atribut APD yang terdeteksi telah sesuai standar.")
+                        st.success("✅ **AREA AMAN**\n\nSeluruh pekerja mematuhi standar APD.")
 
-                    if detections:
-                        det_df = pd.DataFrame(detections)
-                        st.dataframe(
-                            det_df,
-                            hide_index=True,
-                            width="stretch",
-                            height=min(210, 42 + len(det_df) * 36),
-                            column_config={
-                                "Confidence": st.column_config.ProgressColumn(
-                                    "Confidence (%)",
-                                    format="%.1f%%",
-                                    min_value=0,
-                                    max_value=100,
-                                )
-                            },
-                        )
+                m1, m2 = st.columns(2)
+                m1.metric("⚡ Kecepatan", disp_fps)
+                m2.metric("📸 Tersimpan Sesi Ini", f"{cur_saved}")
 
-                    ok_buf, encoded_img = cv2.imencode(".jpg", processed_frame)
-                    if ok_buf:
-                        st.download_button(
-                            label="📥 Unduh Hasil Tangkap Kamera",
-                            data=encoded_img.tobytes(),
-                            file_name=f"safevision_cam_{key_suffix}.jpg",
-                            mime="image/jpeg",
-                            width="stretch",
-                            key=f"dl_cam_{key_suffix}",
-                        )
+            render_live_status()
+
+            with st.expander("ℹ️ Panduan Warna & Sistem", expanded=True):
+                st.markdown(
+                    f"""
+                    - 🟥 **Kotak Merah:** Pelanggaran (`no-helmet`, `no-vest`)
+                    - 🟩 **Kotak Hijau:** Patuh APD (`helmet`, `vest`)
+                    - ⏱️ **Cooldown Aktif:** `{cooldown_sec}` detik per jenis pelanggaran
+                    - 🎯 **Threshold Saat Ini:** `{detector.conf_threshold:.2f}`
+                    """
+                )
 
     # --- HALAMAN 1: KAMERA LAPTOP ---
     if menu == "💻 Kamera Laptop":
         render_page_banner(
             "💻 Pemantauan via Kamera Laptop",
-            "Deteksi kepatuhan penggunaan helm dan rompi keselamatan melalui kamera browser (Cloud/Lokal) maupun stream webcam OpenCV.",
+            "Deteksi kepatuhan penggunaan helm dan rompi keselamatan secara real-time melalui live video stream.",
             [
-                "Mode: Browser Cam & OpenCV",
+                "Protokol: WebRTC Live Stream" if WEBRTC_AVAILABLE else "Sumber: Webcam Internal (Index 0)",
                 f"Confidence: {detector.conf_threshold:.2f}",
                 f"Cooldown: {cooldown_sec}s",
             ],
         )
-
-        if IS_CLOUD_ENV:
-            tab_browser, tab_opencv = st.tabs(
-                ["📸 Kamera Browser (Cloud & Web)", "⚡ Live Stream OpenCV (Khusus Lokal)"]
-            )
+        if WEBRTC_AVAILABLE:
+            start_webrtc_stream("laptop")
         else:
-            tab_opencv, tab_browser = st.tabs(
-                ["⚡ Live Stream OpenCV (Real-Time)", "📸 Kamera Browser (Cloud & Web)"]
-            )
-
-        with tab_browser:
-            render_browser_camera_panel(
-                "laptop",
-                "Izinkan akses kamera di browser, lalu klik 'Take Photo' untuk mendeteksi APD",
-            )
-        with tab_opencv:
-            if IS_CLOUD_ENV:
-                st.info(
-                    "ℹ️ Mode **Live Stream OpenCV (`cv2.VideoCapture(0)`)** hanya dapat digunakan ketika aplikasi dijalankan secara lokal (`streamlit run app.py`). Untuk penggunaan di link hosting ini, gunakan tab **📸 Kamera Browser (Cloud & Web)**."
-                )
             start_camera_stream(0, "laptop")
 
     # --- HALAMAN 2: KAMERA HP (IP CAMERA) ---
     elif menu == "📱 Kamera HP (IP Camera)":
         render_page_banner(
-            "📱 Pemantauan via Kamera Smartphone",
-            "Gunakan kamera HP langsung dari browser (mendukung Cloud/Hosting) atau hubungkan aplikasi IP Webcam di jaringan Wi-Fi lokal.",
+            "📱 Pemantauan via IP Camera (Nirkabel)",
+            "Hubungkan kamera smartphone Android melalui jaringan Wi-Fi lokal menggunakan aplikasi IP Webcam.",
             [
-                "Mode: Browser HP & HTTP MJPEG",
+                "Protokol: HTTP MJPEG Stream",
                 f"Confidence: {detector.conf_threshold:.2f}",
                 f"Cooldown: {cooldown_sec}s",
             ],
         )
 
-        if IS_CLOUD_ENV:
-            tab_hp_browser, tab_hp_ip = st.tabs(
-                ["📸 Kamera Browser HP (Cloud & Web)", "📡 Stream IP Webcam (Wi-Fi Lokal)"]
-            )
-        else:
-            tab_hp_ip, tab_hp_browser = st.tabs(
-                ["📡 Stream IP Webcam (Wi-Fi Lokal)", "📸 Kamera Browser HP (Cloud & Web)"]
-            )
-
-        with tab_hp_browser:
-            render_browser_camera_panel(
-                "hp_web",
-                "Buka halaman ini di browser HP/Laptop, lalu klik 'Take Photo' untuk inspeksi APD",
-            )
-        with tab_hp_ip:
-            if IS_CLOUD_ENV:
-                st.info(
-                    "ℹ️ Alamat IP Wi-Fi lokal (`192.168.x.x`) tidak dapat dijangkau oleh server internet Streamlit Cloud kecuali menggunakan URL publik (seperti ngrok/port-forwarding). Buka link aplikasi ini langsung di browser HP Anda dan gunakan tab **📸 Kamera Browser HP (Cloud & Web)**."
+        with st.container(border=True):
+            col_url, col_tip = st.columns([2.2, 1.2], gap="medium")
+            with col_url:
+                ip_url = st.text_input(
+                    "🔗 Tautan Stream Video (URL):",
+                    value="http://192.168.1.3:8080/video",
+                    placeholder="Contoh: http://192.168.1.10:8080/video",
                 )
-            with st.container(border=True):
-                col_url, col_tip = st.columns([2.2, 1.2], gap="medium")
-                with col_url:
-                    ip_url = st.text_input(
-                        "🔗 Tautan Stream Video (URL):",
-                        value="http://192.168.1.3:8080/video",
-                        placeholder="Contoh: http://192.168.1.10:8080/video",
-                    )
-                with col_tip:
-                    st.caption("💡 **Tips Koneksi Lokal:**")
-                    st.caption("Pastikan laptop & HP berada di Wi-Fi yang sama dan akhiri URL dengan `/video`.")
+            with col_tip:
+                st.caption("💡 **Tips Koneksi:**")
+                st.caption("Pastikan laptop & HP berada di Wi-Fi yang sama dan akhiri URL dengan `/video`.")
 
-            start_camera_stream(ip_url, "hp")
+        start_camera_stream(ip_url, "hp")
 
     # --- HALAMAN 3: UPLOAD FOTO ---
     elif menu == "📤 Upload Foto":
